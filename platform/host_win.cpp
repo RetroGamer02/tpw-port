@@ -29,6 +29,22 @@ namespace tpw::win32 {
 
 namespace {
 
+// 32-bit x86 has the same instructions and exceptions as x86-64 with 32-bit registers (Eip, Eax, Edx) and no REX prefix (in
+// 32-bit code 0x40..0x4f are inc and dec).
+#ifdef _WIN64
+using Word = DWORD64;
+constexpr bool kLong = true;
+#define TPW_CTX_IP Rip
+#define TPW_CTX_AX Rax
+#define TPW_CTX_DX Rdx
+#else
+using Word = DWORD;
+constexpr bool kLong = false;
+#define TPW_CTX_IP Eip
+#define TPW_CTX_AX Eax
+#define TPW_CTX_DX Edx
+#endif
+
 // The length of the div or idiv (F6 /6 /7, F7 /6 /7) at code, with its operand size; 0 when it is not one.
 size_t DivideLength(const uint8_t* code, bool& wide16, bool& wide64, bool& byte) {
     size_t i = 0;
@@ -44,7 +60,7 @@ size_t DivideLength(const uint8_t* code, bool& wide16, bool& wide64, bool& byte)
         if (i == 4) return 0;
     }
     uint8_t rex = 0;
-    if ((code[i] & 0xF0) == 0x40) rex = code[i++];
+    if (kLong && (code[i] & 0xF0) == 0x40) rex = code[i++];
     wide64 = (rex & 8) != 0;
     const uint8_t opcode = code[i++];
     if (opcode != 0xF6 && opcode != 0xF7) return 0;
@@ -54,7 +70,7 @@ size_t DivideLength(const uint8_t* code, bool& wide16, bool& wide64, bool& byte)
     if (reg != 6 && reg != 7) return 0;
     if (mod != 3) {
         if (rm == 4 && (code[i++] & 7) == 5 && mod == 0) i += 4;   // a SIB byte, with a disp32 base
-        else if (rm == 5 && mod == 0) i += 4;                     // RIP-relative
+        else if (rm == 5 && mod == 0) i += 4;                     // RIP-relative (32-bit code: an absolute address)
         i += mod == 1 ? 1 : mod == 2 ? 4 : 0;
     }
     return i;
@@ -65,7 +81,7 @@ LONG CALLBACK OnIntegerTrap(EXCEPTION_POINTERS* info) {
     if (code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_INT_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT* c = info->ContextRecord;
     bool wide16, wide64, byte;
-    const size_t length = DivideLength(reinterpret_cast<const uint8_t*>(c->Rip), wide16, wide64, byte);
+    const size_t length = DivideLength(reinterpret_cast<const uint8_t*>(c->TPW_CTX_IP), wide16, wide64, byte);
     if (length == 0) return EXCEPTION_CONTINUE_SEARCH;
     // By zero: quotient 0, remainder the dividend. INT_MIN / -1: quotient INT_MIN (the dividend), remainder 0.
     const bool overflow = code == EXCEPTION_INT_OVERFLOW;
@@ -73,25 +89,25 @@ LONG CALLBACK OnIntegerTrap(EXCEPTION_POINTERS* info) {
     if (!told) {
         told = true;
         tpw::Log("%s at %p (exe base %p) answered as the Mac does", overflow ? "INT_MIN / -1" : "a division by zero",
-                 reinterpret_cast<void*>(c->Rip), static_cast<void*>(GetModuleHandleW(nullptr)));
+                 reinterpret_cast<void*>(c->TPW_CTX_IP), static_cast<void*>(GetModuleHandleW(nullptr)));
     }
     if (byte) {   // AX by r/m8: AL the quotient, AH the remainder
-        const DWORD64 al = c->Rax & 0xFF;
-        c->Rax = (c->Rax & ~DWORD64(0xFFFF)) | (overflow ? al : 0) | ((overflow ? 0 : al) << 8);
-    } else if (wide64) {
-        const DWORD64 dividend = c->Rax;
-        c->Rax = overflow ? dividend : 0;
-        c->Rdx = overflow ? 0 : dividend;
+        const Word al = c->TPW_CTX_AX & 0xFF;
+        c->TPW_CTX_AX = (c->TPW_CTX_AX & ~Word(0xFFFF)) | (overflow ? al : 0) | ((overflow ? 0 : al) << 8);
+    } else if (wide64) {   // x86-64 only (REX.W)
+        const Word dividend = c->TPW_CTX_AX;
+        c->TPW_CTX_AX = overflow ? dividend : 0;
+        c->TPW_CTX_DX = overflow ? 0 : dividend;
     } else if (wide16) {
-        const DWORD64 ax = c->Rax & 0xFFFF;
-        c->Rax = (c->Rax & ~DWORD64(0xFFFF)) | (overflow ? ax : 0);
-        c->Rdx = (c->Rdx & ~DWORD64(0xFFFF)) | (overflow ? 0 : ax);
+        const Word ax = c->TPW_CTX_AX & 0xFFFF;
+        c->TPW_CTX_AX = (c->TPW_CTX_AX & ~Word(0xFFFF)) | (overflow ? ax : 0);
+        c->TPW_CTX_DX = (c->TPW_CTX_DX & ~Word(0xFFFF)) | (overflow ? 0 : ax);
     } else {   // a 32-bit result zero-extends, as the instruction's would
-        const DWORD64 eax = c->Rax & 0xFFFFFFFF;
-        c->Rax = overflow ? eax : 0;
-        c->Rdx = overflow ? 0 : eax;
+        const Word eax = c->TPW_CTX_AX & 0xFFFFFFFF;
+        c->TPW_CTX_AX = overflow ? eax : 0;
+        c->TPW_CTX_DX = overflow ? 0 : eax;
     }
-    c->Rip += length;
+    c->TPW_CTX_IP += static_cast<Word>(length);
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
@@ -146,7 +162,9 @@ LONG CALLBACK OnFatalException(EXCEPTION_POINTERS* info) {
         add(line);
     }
     add("\nstack:");
-    CONTEXT context = *info->ContextRecord;   // walked with the unwind tables, as a debugger would
+    CONTEXT context = *info->ContextRecord;
+#ifdef _WIN64
+    // walked with the unwind tables, as a debugger would
     for (int frame = 0; frame < 32 && context.Rip != 0; ++frame) {
         Describe(context.Rip, where, sizeof where);
         std::snprintf(line, sizeof line, "\n  %s", where);
@@ -162,6 +180,25 @@ LONG CALLBACK OnFatalException(EXCEPTION_POINTERS* info) {
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context, &handlerData, &establisher, nullptr);
         }
     }
+#else
+    // 32-bit x86 has no unwind tables to walk: the saved-EBP chain is followed (the build keeps frame pointers, as the
+    // port's CMakeLists.txt asks), each link read with ReadProcessMemory so that a bad one ends the walk and not the report.
+    DWORD ip = context.Eip, bp = context.Ebp;
+    for (int frame = 0; frame < 32 && ip != 0; ++frame) {
+        Describe(ip, where, sizeof where);
+        std::snprintf(line, sizeof line, "\n  %s", where);
+        add(line);
+        DWORD link[2] = {0, 0};   // the caller's EBP, the return address
+        SIZE_T got = 0;
+        if (bp == 0 || (bp & 3) != 0 ||
+            !ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(bp)), link, sizeof link, &got) ||
+            got != sizeof link || link[0] <= bp) {
+            break;
+        }
+        ip = link[1];
+        bp = link[0];
+    }
+#endif
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

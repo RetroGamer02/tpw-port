@@ -50,7 +50,8 @@ namespace {
 using bfl::FileSystem::CFile;
 using bfl::FileSystem::CMemFile;
 
-static_assert(sizeof(CMemFile) == 16, "a file slot of the recorder");
+// TPW_PORT_FIX host32 CActionRecorder file slots | Mac: three 8-byte CMemFile objects in the recorder | Port: the slots are 16 bytes on every host (ActionRecorder.h) and the object only has to fit: 16 bytes on a 64-bit host, 8 on a 32-bit one | Why: the assertion held only the 64-bit size
+static_assert(sizeof(CMemFile) <= 16, "a file slot of the recorder");
 
 CFile* FileOf(uint8_t* slot) { return reinterpret_cast<CFile*>(slot); }
 

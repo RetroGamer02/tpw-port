@@ -31,7 +31,21 @@ extern "C" int pthread_set_qos_class_self_np(qos_class_t qos, int) {
     return 0;
 }
 
+#if defined(__x86_64__) || defined(__i386__)
+// x86-64 and 32-bit x86 trap the same instructions and differ in the registers' names, in REX (64-bit code only: in 32-bit code
+// 0x40..0x4f are inc and dec) and in addressing (RIP-relative is 64-bit only: 32-bit code's mod 0 / rm 5 is an absolute disp32).
 #if defined(__x86_64__)
+constexpr bool kLong = true;
+#define TPW_REG_IP REG_RIP
+#define TPW_REG_AX REG_RAX
+#define TPW_REG_DX REG_RDX
+#else
+constexpr bool kLong = false;
+#define TPW_REG_IP REG_EIP
+#define TPW_REG_AX REG_EAX
+#define TPW_REG_DX REG_EDX
+#endif
+
 namespace tpw::host_linux {
 
 namespace {
@@ -45,9 +59,14 @@ struct Divide {
     uint64_t divisor = 0;
 };
 
-// The gregs index of a register in the instruction's numbering (rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15).
+// The gregs index of a register in the instruction's numbering (rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15; the first
+// eight, as eax.. edi, in 32-bit code, whose instructions cannot name more).
+#if defined(__x86_64__)
 const int kRegisters[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
                             REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+#else
+const int kRegisters[8] = {REG_EAX, REG_ECX, REG_EDX, REG_EBX, REG_ESP, REG_EBP, REG_ESI, REG_EDI};
+#endif
 
 uint64_t ReadMemory(uintptr_t address, int size) {
     uint64_t value = 0;
@@ -71,7 +90,7 @@ bool DecodeDivide(const uint8_t* code, const greg_t* gregs, Divide& out) {
         if (i == 4) return false;
     }
     uint8_t rex = 0;
-    if ((code[i] & 0xF0) == 0x40) rex = code[i++];
+    if (kLong && (code[i] & 0xF0) == 0x40) rex = code[i++];
     const bool wide64 = (rex & 8) != 0;
     const uint8_t opcode = code[i++];
     if (opcode != 0xF6 && opcode != 0xF7) return false;
@@ -91,7 +110,7 @@ bool DecodeDivide(const uint8_t* code, const greg_t* gregs, Divide& out) {
         out.length = i;
         return true;
     }
-    // A memory operand: [base + index * scale + displacement], or RIP-relative.
+    // A memory operand: [base + index * scale + displacement], or RIP-relative (64-bit code) or absolute (32-bit code).
     int64_t address = 0;
     bool ripRelative = false;
     if (rm == 4) {   // a SIB byte
@@ -109,7 +128,7 @@ bool DecodeDivide(const uint8_t* code, const greg_t* gregs, Divide& out) {
             address += static_cast<int64_t>(gregs[kRegisters[base]]);
         }
     } else if (rm == 5 && mod == 0) {
-        ripRelative = true;
+        ripRelative = kLong;   // 32-bit code: the displacement alone is the address
         int32_t disp = 0;
         std::memcpy(&disp, code + i, 4);
         i += 4;
@@ -142,7 +161,7 @@ void OnDivideTrap(int signal, siginfo_t* info, void* context) {
     greg_t* g = uc->uc_mcontext.gregs;
     Divide divide;
     if (info->si_code == FPE_INTDIV || info->si_code == FPE_INTOVF) {
-        if (DecodeDivide(reinterpret_cast<const uint8_t*>(g[REG_RIP]), g, divide)) {
+        if (DecodeDivide(reinterpret_cast<const uint8_t*>(g[TPW_REG_IP]), g, divide)) {
             // By zero: quotient 0, remainder the dividend. INT_MIN / -1: quotient INT_MIN (the dividend), remainder 0.
             const bool overflow = divide.divisor != 0;
             static bool told = false;   // where the game counts on it, once (addr2line -e tpw_launcher <address - base> names the function)
@@ -151,7 +170,7 @@ void OnDivideTrap(int signal, siginfo_t* info, void* context) {
                 static char text[256];
                 const int length =
                     std::snprintf(text, sizeof text, "platform: %s at %p (exe base %p) answered as the Mac does\n",
-                                  overflow ? "INT_MIN / -1" : "a division by zero", reinterpret_cast<void*>(g[REG_RIP]),
+                                  overflow ? "INT_MIN / -1" : "a division by zero", reinterpret_cast<void*>(g[TPW_REG_IP]),
                                   static_cast<const void*>(__executable_start));
                 if (length > 0) {
                     (void)!write(2, text, static_cast<size_t>(length));
@@ -159,33 +178,33 @@ void OnDivideTrap(int signal, siginfo_t* info, void* context) {
                     if (fd >= 0) tpw::WriteScrubbed(fd, text, static_cast<size_t>(length));
                 }
             }
-            const uint64_t rax = static_cast<uint64_t>(g[REG_RAX]);
-            const uint64_t rdx = static_cast<uint64_t>(g[REG_RDX]);
+            const uint64_t rax = static_cast<uint64_t>(g[TPW_REG_AX]);
+            const uint64_t rdx = static_cast<uint64_t>(g[TPW_REG_DX]);
             switch (divide.size) {
                 case 1: {   // AX by r/m8: AL the quotient, AH the remainder
                     const uint64_t al = rax & 0xFF;
-                    g[REG_RAX] = static_cast<greg_t>((rax & ~uint64_t(0xFFFF)) | (overflow ? al : 0) | ((overflow ? 0 : al) << 8));
+                    g[TPW_REG_AX] = static_cast<greg_t>((rax & ~uint64_t(0xFFFF)) | (overflow ? al : 0) | ((overflow ? 0 : al) << 8));
                     break;
                 }
                 case 2: {
                     const uint64_t ax = rax & 0xFFFF;
-                    g[REG_RAX] = static_cast<greg_t>((rax & ~uint64_t(0xFFFF)) | (overflow ? ax : 0));
-                    g[REG_RDX] = static_cast<greg_t>((rdx & ~uint64_t(0xFFFF)) | (overflow ? 0 : ax));
+                    g[TPW_REG_AX] = static_cast<greg_t>((rax & ~uint64_t(0xFFFF)) | (overflow ? ax : 0));
+                    g[TPW_REG_DX] = static_cast<greg_t>((rdx & ~uint64_t(0xFFFF)) | (overflow ? 0 : ax));
                     break;
                 }
                 case 4: {   // a 32-bit result zero-extends, as the instruction's would
                     const uint64_t eax = rax & 0xFFFFFFFF;
-                    g[REG_RAX] = static_cast<greg_t>(overflow ? eax : 0);
-                    g[REG_RDX] = static_cast<greg_t>(overflow ? 0 : eax);
+                    g[TPW_REG_AX] = static_cast<greg_t>(overflow ? eax : 0);
+                    g[TPW_REG_DX] = static_cast<greg_t>(overflow ? 0 : eax);
                     break;
                 }
                 default: {
-                    g[REG_RAX] = static_cast<greg_t>(overflow ? rax : 0);
-                    g[REG_RDX] = static_cast<greg_t>(overflow ? 0 : rax);
+                    g[TPW_REG_AX] = static_cast<greg_t>(overflow ? rax : 0);
+                    g[TPW_REG_DX] = static_cast<greg_t>(overflow ? 0 : rax);
                     break;
                 }
             }
-            g[REG_RIP] += static_cast<greg_t>(divide.length);
+            g[TPW_REG_IP] += static_cast<greg_t>(divide.length);
             return;
         }
     }
@@ -219,7 +238,7 @@ void DivideLikeTheMac() {
 }  // namespace tpw::host_linux
 #else
 namespace tpw::host_linux {
-void DivideLikeTheMac() {}   // AArch64 divides as the Mac does
+void DivideLikeTheMac() {}   // AArch64 divides as the Mac does (so does 32-bit Arm with a divide instruction)
 }  // namespace tpw::host_linux
 #endif
 #endif

@@ -1085,6 +1085,7 @@ struct sBraceEntry {
     uint32_t mIndex;                  // 0x04  the data node index
     uint8_t mF08[8];                  // 0x08
     tag_sTrackBrace* mBrace;          // 0x10
+    TPW_HOST32(uint8_t mPad14[0x18 - 0x10 - sizeof(void*)];)   // a 32-bit host: the pointer's other 4 bytes (TPCoaster.h), so the entry keeps the 0x58 stride
     uint8_t mF18[0x58 - 0x18];        // 0x18
 };
 static_assert(sizeof(sBraceEntry) == 0x58, "entry size");

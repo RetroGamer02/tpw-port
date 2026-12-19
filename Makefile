@@ -1,4 +1,4 @@
-# Builds the launcher on an Apple Silicon or Intel Mac, or on a 64-bit Linux (x86-64 or AArch64). `make` builds
+# Builds the launcher on an Apple Silicon or Intel Mac, or on Linux (x86-64, 32-bit x86 or AArch64; docs/32bit.md). `make` builds
 # build/tpw_launcher; `make run` starts it; `make test` builds everything and runs the tests.
 #
 # The CMake release fetched when a Mac has no CMake 3.20 or newer (the macOS universal tarball, its SHA-256):
@@ -62,7 +62,7 @@ ifeq ($(SYSTEM),Darwin)
 	@case "`uname -m`" in arm64|x86_64) ;; *) echo "This build needs an Apple Silicon or Intel Mac."; exit 1 ;; esac
 	@echo "==> macOS `sw_vers -productVersion`, `uname -m`"
 else ifeq ($(SYSTEM),Linux)
-	@case "`uname -m`" in x86_64|aarch64|arm64) ;; *) echo "This build needs a 64-bit Linux on an x86-64 or AArch64 processor."; exit 1 ;; esac
+	@case "`uname -m`" in x86_64|aarch64|arm64|i386|i486|i586|i686) ;; *) echo "This build needs Linux on an x86-64, 32-bit x86 or AArch64 processor."; exit 1 ;; esac
 	@echo "==> Linux, `(. /etc/os-release 2>/dev/null && echo "$${PRETTY_NAME:-$$NAME}")`, `uname -m`"
 else
 	@echo "This build is for macOS and Linux. On Windows, use build.cmd."

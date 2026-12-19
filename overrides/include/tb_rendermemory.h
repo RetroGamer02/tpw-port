@@ -30,7 +30,8 @@ struct SRenderLoadInfo {
     uint8_t* mData;        // 0x28  where the pool's vertex data stood when the record was made
     uint8_t* mIndexData;   // 0x2c  the same for the index data
     uint8_t mF30[8];
-    uint8_t mHostTail[0x10];   // host only: the two pointers SPrimitive keeps after the Mac's
+    // TPW_PORT_FIX host32 SRenderLoadInfo::mHostTail | Mac: no such bytes | Port: two host pointers' worth: 0x10 bytes on a 64-bit host (as before), 8 on a 32-bit one | Why: SPrimitive's two texture pointers are 4 bytes each there, and the record has to stay the size of SPrimitive
+    uint8_t mHostTail[2 * sizeof(void*)];   // host only: the two pointers SPrimitive keeps after the Mac's
                                // fields (mTexture1 and mTexture2, Mac 0x0c and 0x10)
 };
 

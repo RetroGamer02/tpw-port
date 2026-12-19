@@ -25,6 +25,219 @@
 #include <vector>
 #include "log_file.h"   // the failure reports go to the log file too
 
+#if UINTPTR_MAX == 0xFFFFFFFFu
+// TPW_PORT_FIX host32 ArenaAlloc/ArenaFree/ArenaOffset | Mac: one reserved range of address space (0xF0000000 bytes) that every Ptr32 is an offset into | Port: on a 32-bit host the arena is the heap itself with its base at 0, so a Ptr32's offset is the block's own address, every address can be kept in a 32-bit field, and a block is a 16-byte-aligned heap block behind its 16-byte header | Why: a 32-bit process cannot reserve that range; with the base at 0 the offset is also the host address (as on a 4 GB-aligned 64-bit arena, where gMslMacAddressHigh is 0), so the translation's other pointer model, a 32-bit word, names the same bytes as its Ptr32s
+#ifdef _WIN32
+#include <malloc.h>
+#endif
+namespace tpw {
+
+uint8_t* gArenaBase = nullptr;   // 0: an offset is an address (platform/arena.h)
+
+namespace {
+
+constexpr size_t kHeader = 16;
+constexpr uint32_t kLive = 0x4c495645, kFree = 0x46524545;
+
+struct Header {
+    uint64_t size;     // what the caller asked for
+    uint32_t bin;      // next header in the ownership registry (a 32-bit address); no size class here
+    uint32_t state;    // kLive or kFree
+};
+static_assert(sizeof(Header) == kHeader, "arena block header");
+
+// online.cpp keeps every word from 0xF0000000 up for its table handles, so no block may be there. A process on a 64-bit system
+// can be given addresses that high (the system puts big blocks just under the libraries it maps near the top of 4 GB), so the
+// free span that starts at 0xF0000000 is reserved, with no access, before the first block: nothing else is then given an address
+// in it, and what lies above the span is already something else's (a library, the stack). The span is as long as the free
+// space goes, found by halving, because the libraries and the stack are in the way of a longer one. Where nothing can be had
+// (a system whose processes stop lower, where there are no such addresses) the check in ArenaAlloc remains.
+constexpr uintptr_t kTopBase = 0xF0000000u;
+constexpr size_t kTopLimit = 0x0FFF0000u;     // to 0xFFFF0000: the last 64 KB are never mapped
+constexpr size_t kTopStep = 0x10000u;         // the granularity of the reservation (a block of 128 KB or more cannot fit in less)
+
+// Reserves [kTopBase, kTopBase + length); false if any of it is taken.
+bool TryReserveTop(size_t length) {
+#ifdef _WIN32
+    return VirtualAlloc(reinterpret_cast<void*>(kTopBase), length, MEM_RESERVE, PAGE_NOACCESS) != nullptr;
+#else
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+#ifdef MAP_FIXED_NOREPLACE
+    flags |= MAP_FIXED_NOREPLACE;
+#endif
+    void* top = mmap(reinterpret_cast<void*>(kTopBase), length, PROT_NONE, flags, -1, 0);
+    if (top == MAP_FAILED) return false;
+    if (top == reinterpret_cast<void*>(kTopBase)) return true;
+    munmap(top, length);   // a hint the system did not take
+    return false;
+#endif
+}
+
+void ReleaseTop(size_t length) {
+#ifdef _WIN32
+    VirtualFree(reinterpret_cast<void*>(kTopBase), 0, MEM_RELEASE);
+    (void)length;
+#else
+    munmap(reinterpret_cast<void*>(kTopBase), length);
+#endif
+}
+
+void ReserveTop() {
+    if (TryReserveTop(kTopLimit)) return;   // the whole range was free
+    size_t good = 0, bad = kTopLimit;       // good: a length that was free; bad: one that was not
+    while (bad - good > kTopStep) {
+        const size_t mid = good + ((bad - good) / 2 & ~(kTopStep - 1));
+        if (mid == good) break;
+        if (TryReserveTop(mid)) { ReleaseTop(mid); good = mid; } else { bad = mid; }
+    }
+    if (good != 0) TryReserveTop(good);
+}
+
+// Never destroyed: the game's global objects free arena blocks from their destructors while the program exits.
+std::mutex& gLock = *new std::mutex;
+size_t gLive = 0;   // the sizes asked for in the live blocks
+size_t gPeak = 0;   // the most gLive has been
+
+// InArena means that a pointer fits the 32-bit pointer model, not that ArenaAlloc made it. Track exact live allocations
+// separately so the global operator delete can distinguish these blocks from ordinary malloc/new allocations. The link
+// occupies Header::bin, which is otherwise unused on this host; the registry itself never allocates and cannot recurse
+// through operator new.
+constexpr size_t kRegistryBuckets = 1024;
+static_assert((kRegistryBuckets & (kRegistryBuckets - 1)) == 0, "registry bucket count is a power of two");
+Header* gRegistry[kRegistryBuckets] = {};
+
+size_t RegistryBucket(const void* block) {
+    return (reinterpret_cast<uintptr_t>(block) >> 4) & (kRegistryBuckets - 1);
+}
+Header* RegistryNext(const Header* header) {
+    return reinterpret_cast<Header*>(static_cast<uintptr_t>(header->bin));
+}
+void SetRegistryNext(Header* header, Header* next) {
+    header->bin = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(next));
+}
+Header* FindBlockLocked(const void* block, Header** previousOut = nullptr) {
+    Header* previous = nullptr;
+    for (Header* header = gRegistry[RegistryBucket(block)]; header != nullptr; header = RegistryNext(header)) {
+        if (reinterpret_cast<const uint8_t*>(header) + kHeader == block) {
+            if (previousOut != nullptr) *previousOut = previous;
+            return header;
+        }
+        previous = header;
+    }
+    if (previousOut != nullptr) *previousOut = nullptr;
+    return nullptr;
+}
+
+[[noreturn]] void Fail(const char* what, const void* address) {
+    ::tpw::LogRawF("arena: %s (%p)\n", what, address);
+    std::abort();
+}
+
+}  // namespace
+
+uint8_t* ArenaBase() { return gArenaBase; }
+
+void* ArenaAlloc(size_t size) {
+    static const bool reserved = (ReserveTop(), true);
+    (void)reserved;
+    if (size > SIZE_MAX - kHeader - 16) return nullptr;
+    const size_t total = kHeader + size;
+#ifdef _WIN32
+    void* raw = _aligned_malloc(total, 16);
+#else
+    void* raw = nullptr;
+    if (posix_memalign(&raw, 16, total) != 0) raw = nullptr;
+#endif
+    if (raw == nullptr) return nullptr;   // the address space is used up
+    // The fallback of ReserveTop: a block that reaches the table handles' range is refused, as a full arena refuses.
+    const uintptr_t rawAddress = reinterpret_cast<uintptr_t>(raw);
+    if (rawAddress >= kTopBase || total > kTopBase - rawAddress) {
+#ifdef _WIN32
+        _aligned_free(raw);
+#else
+        std::free(raw);
+#endif
+        return nullptr;
+    }
+    Header* header = static_cast<Header*>(raw);
+    header->size = size;
+    header->state = kLive;
+    {
+        std::lock_guard<std::mutex> lock(gLock);
+        const size_t bucket = RegistryBucket(reinterpret_cast<uint8_t*>(header) + kHeader);
+        SetRegistryNext(header, gRegistry[bucket]);
+        gRegistry[bucket] = header;
+        gLive += size;
+        if (gLive > gPeak) gPeak = gLive;
+    }
+    return reinterpret_cast<uint8_t*>(header) + kHeader;
+}
+
+void* ArenaAllocZeroed(size_t size) {
+    void* block = ArenaAlloc(size);
+    if (block != nullptr) std::memset(block, 0, size);
+    return block;
+}
+
+void ArenaFree(void* block) {
+    if (block == nullptr) return;
+    if ((reinterpret_cast<uintptr_t>(block) & 15) != 0) Fail("freeing a block that is not from the arena", block);
+    Header* header = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gLock);
+        Header* previous = nullptr;
+        header = FindBlockLocked(block, &previous);
+        if (header == nullptr)
+            Fail("freeing what is not a block", block);
+        // Remove it before returning its storage to malloc: a concurrent ownership query must not claim a freed block.
+        Header* next = RegistryNext(header);
+        if (previous != nullptr) SetRegistryNext(previous, next);
+        else gRegistry[RegistryBucket(block)] = next;
+        SetRegistryNext(header, nullptr);
+        if (header->state != kLive) Fail(header->state == kFree ? "block freed twice" : "freeing what is not a block", block);
+        header->state = kFree;
+        gLive -= static_cast<size_t>(header->size);
+    }
+#ifdef _WIN32
+    _aligned_free(header);
+#else
+    std::free(header);
+#endif
+}
+
+size_t ArenaSize(const void* block) {
+    if (block == nullptr || (reinterpret_cast<uintptr_t>(block) & 15) != 0)
+        Fail("size of what is not a live block", block);
+    std::lock_guard<std::mutex> lock(gLock);
+    const Header* header = FindBlockLocked(block);
+    if (header == nullptr || header->state != kLive) Fail("size of what is not a live block", block);
+    return static_cast<size_t>(header->size);
+}
+
+bool ArenaOwns(const void* address) {
+    if (address == nullptr || (reinterpret_cast<uintptr_t>(address) & 15) != 0) return false;
+    std::lock_guard<std::mutex> lock(gLock);
+    const Header* header = FindBlockLocked(address);
+    return header != nullptr && header->state == kLive;
+}
+
+bool InArena(const void* address) { return address != nullptr; }   // every address is, with the base at 0
+
+uint32_t ArenaOffset(const void* address) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(address)); }
+
+size_t ArenaLiveBytes() {
+    std::lock_guard<std::mutex> lock(gLock);
+    return gLive;
+}
+
+size_t ArenaHighWater() {
+    std::lock_guard<std::mutex> lock(gLock);
+    return gPeak;
+}
+
+}  // namespace tpw
+#else   // 64-bit host: the reserved range below
+
 namespace tpw {
 
 uint8_t* gArenaBase = nullptr;
@@ -245,3 +458,4 @@ size_t ArenaHighWater() {
 }
 
 }  // namespace tpw
+#endif  // UINTPTR_MAX

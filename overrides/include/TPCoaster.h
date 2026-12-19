@@ -28,6 +28,12 @@ struct sWraparoundQueue {
     void* mBlock;                     // 0x04
     uint8_t mF08[0x18];               // 0x08..0x1f on the Mac (words and two pointers into the block)
 };
+// TPW_PORT_FIX host32 TPW_HOST32 | Mac: pointers are 4 bytes | Port: TPW_HOST32(...) declares its members only on a 32-bit host, where a record whose host layout pads each pointer to 8 bytes (the coaster64 layouts below) takes an explicit filler of the same size, so every offset and every Mac-stride array is the same on both hosts | Why: the coaster records' sizes and offsets are asserted, and the 64-bit host got its padding from alignment
+#if UINTPTR_MAX == 0xFFFFFFFFu
+#define TPW_HOST32(...) __VA_ARGS__
+#else
+#define TPW_HOST32(...)
+#endif
 struct tag_sTrackBrace;
 struct sCarType;
 struct tag_sCoasterType;
@@ -276,7 +282,9 @@ struct tag_sBezierControl {
     float mF08;                           // 0x08  the control's place along the track: the sample number the banking indexes (an unsigned conversion), and ExtrudeTrackSection's ring t
     float mF0C;                           // 0x0c  added to the brace's number (or to its +0x6c) for the twist and the bank blend
     tag_sTrackBrace* mBrace;              // 0x10  the control's brace (word 0 the brace's number, +0x6c, +0xe4 read; taken for a brace)
+    TPW_HOST32(uint8_t mPad14[0x18 - 0x10 - sizeof(void*)];)   // a 32-bit host: the pointer's other 4 bytes, so mNext stays at 0x18
     tag_sBezierControl* mNext;            // 0x18  the next control of the list (the host pointer covers the Mac word at 0x1c as mBrace covers 0x14; unit w215, name invented)
+    TPW_HOST32(uint8_t mPad1C[0x20 - 0x18 - sizeof(void*)];)   // a 32-bit host: the pointer's other 4 bytes, so mF20 stays at 0x20
     uint8_t mF20[0x40 - 0x20];            // 0x20
     s3DPoint mF40;                        // 0x40  the control's point (the ring before the first starts at the spline's first control's)
     uint8_t mF4C[0x58 - 0x4c];            // 0x4c
@@ -382,6 +390,7 @@ struct sPylonControl {
             uint8_t mPad04[8];        // 0x04
             uint32_t mF0C;            // 0x0c
             char* mName;              // 0x10  a copy of the .sam name (not freed by DestroyCoasterTypes)
+            TPW_HOST32(uint8_t mPad14[0x18 - 0x10 - sizeof(void*)];)   // a 32-bit host: the pointer's other 4 bytes, so mF18 stays at 0x18
             // 0x18..0x54: unit w148 (SetupPylonData) names the words it writes (invented): indexes of the pylon mesh's embedded
             // entries and counts. The Mac's name word is 4 bytes and its ride type number is at 0x14 (see mRideType, at the end).
             int32_t mF18;             // 0x18  entry of kind 0x100000, or -1
@@ -426,7 +435,7 @@ struct sPylonControl {
         };
     };
 };
-static_assert(sizeof(sPylonControl) == 0x128, "pylon control size");
+static_assert(sizeof(sPylonControl) == (sizeof(void*) == 8 ? 0x128 : 0x124), "pylon control size");   // a 32-bit host: the Mac's own 0x124 (no 8-byte alignment to round up to)
 static_assert(offsetof(sPylonControl, mName) == 0x10 && offsetof(sPylonControl, mF58) == 0x58 &&
               offsetof(sPylonControl, mFCC) == 0xcc && offsetof(sPylonControl, mFD0) == 0xd0, "pylon control offsets");
 struct tag_sCrossSectionSelect;
@@ -596,10 +605,10 @@ struct sTrackBraceData {
         uint32_t mF18;                // 0x18  the control pointer's low word (compared by DoMovePylon)
         const float* mF18Table;       // 0x18  (unit v5214) the pylon control, read as a float table (the animation ranges at +0xd0)
     };
-    uint8_t mF1C[0x38 - 0x20];        // 0x1c  x, y, z (host 0x20), then the Mac's next and previous pylon
+    uint8_t mF1C[sizeof(void*) == 8 ? 0x38 - 0x20 : 0x2c - 0x1c];   // 0x1c  x, y, z (host 0x20, 32-bit host 0x1c), then the previous pylon
     uint32_t mF30;                    // 0x30  (host 0x38) the braces; above 1: the second kind of pylon (StartMovePylon)
     struct sPylonOwner* mOwner;       // 0x34  (host 0x40) the first of the braces
-    uint8_t mF48[0x70 - 0x48];        // the rest of the braces and the next pylon
+    uint8_t mF48[5 * sizeof(void*)];  // the rest of the braces and the next pylon (host 0x48..0x6f, 32-bit host 0x34..0x47)
     struct tag_sCoasterInstance* mInstance;   // 0x14 on the Mac (host 0x70) the coaster
 };
 // Unit v5731: the Mac's {count, 0x4 block, 0x8 block}; the blocks hold count entries of 0x58 bytes. Native pointers, so the host offsets are 0,
@@ -1311,9 +1320,11 @@ struct sCoasterTrackParams {
     uint32_t mF00;                    // 0x00
     uint32_t mPylonCount;             // 0x04
     uint32_t mBraceCount;             // 0x08  (not the host instance's mBraceCount)
+    TPW_HOST32(uint8_t mF0C[0x14 - 0x0c];)   // a 32-bit host: the two words the 64-bit host's alignment leaves, so the pointers are at the Mac's places
     sPylonRecord* mPylonTail;         // 0x14  the last pylon (not the host instance's mPylonTail)
     tag_sTrackBrace* mLastBrace;      // 0x18  (unit v51074) GetTrackBrace's start, the chain of the braces' +0x64 (the instance's mLastBrace)
     tag_sTrackBrace* mBraceHead;      // 0x1c  the first brace (the instance's mBraces)
+    TPW_HOST32(uint8_t mF20[0x24 - 0x20];)   // a 32-bit host: the word between the two, the Mac's place for mBraceTail
     tag_sTrackBrace* mBraceTail;      // 0x24  the last brace (not the host instance's mPreviewBrace)
 };
 static_assert(offsetof(tag_sCoasterInstance, mLastBrace) - offsetof(tag_sCoasterInstance, mBlock3C) == offsetof(sCoasterTrackParams, mLastBrace));

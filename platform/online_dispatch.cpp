@@ -26,6 +26,7 @@
 #include "lobby.h"
 #include "online.h"
 #include "platform/arena.h"
+#include "arena_ownership.h"
 #include "std_basic_filebuf.h"
 #include "std_basic_istream.h"
 #include "ui_DrawObject.h"
@@ -59,7 +60,7 @@ void* OperatorNew(uint32_t size) {
     return IME::MslNew(size);
 }
 void OperatorDelete(void* p) {
-    if (p != nullptr && tpw::InArena(p)) tpw::ArenaFree(p);
+    if (p != nullptr && tpw::ArenaOwns(p)) tpw::ArenaFree(p);
     else IME::MslDelete(p);
 }
 

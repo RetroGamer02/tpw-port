@@ -25,7 +25,8 @@ struct Rep {
     uint32_t mWord;       // +0x0c  the characters' arena offset (the Mac's word)
     void* mData;          // +0x10  the same characters, native (IME::MslWideStringRep::mData)
 };
-static_assert(sizeof(Rep) == 24 && offsetof(Rep, mWord) == 0x0c && offsetof(Rep, mData) == 0x10, "the representation's layout");
+// The native pointer ends the record: 24 bytes on a 64-bit host, 20 on a 32-bit one (the Mac's own layout; every offset is the same).
+static_assert(sizeof(Rep) == 0x10 + sizeof(void*) && offsetof(Rep, mWord) == 0x0c && offsetof(Rep, mData) == 0x10, "the representation's layout");
 
 std::unordered_set<uint32_t>& Live() {
     static std::unordered_set<uint32_t> live;

@@ -16,6 +16,7 @@
 
 #include "platform.h"
 #include "platform/arena.h"
+#include "arena_ownership.h"
 #include "platform/msl.h"
 #include "ui_ime.h"
 
@@ -51,7 +52,7 @@ void* MslNewArray(uint32_t size) { return Allocate(size); }
 
 // A block from the arena (a deque's table or block, whose address a 32-bit word keeps) goes back there.
 void MslDelete(void* p) {
-    if (p != nullptr && tpw::InArena(p)) tpw::ArenaFree(p);
+    if (p != nullptr && tpw::ArenaOwns(p)) tpw::ArenaFree(p);
     else ::operator delete(p);
 }
 
@@ -101,7 +102,7 @@ char16_t* MslWmemmove(char16_t* d, const char16_t* s, uint32_t n) {
 // operator delete took any block (a message centre subscription's tree node, SubscriptionTree::erase). The host's delete sends an
 // arena block back to the arena; every other block goes to the C library, as the default delete does.
 void operator delete(void* p) noexcept {
-    if (p != nullptr && tpw::InArena(p)) tpw::ArenaFree(p);
+    if (p != nullptr && tpw::ArenaOwns(p)) tpw::ArenaFree(p);
     else std::free(p);
 }
 void operator delete[](void* p) noexcept { ::operator delete(p); }

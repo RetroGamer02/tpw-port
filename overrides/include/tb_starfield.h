@@ -98,8 +98,9 @@ struct SSpriteEngineData {
         uint16_t mPartCount;         //       how many partial textures mTexture holds, with a pixel block (GeneratePartialTexture)
     };
 };
-static_assert(sizeof(SSpriteEngineData) == 0x20, "the host sprite: two pointers, a float and six halfwords");
-static_assert(sizeof(SSpriteEngineData::SurfaceWords) == 0x10, "mWords covers the same four words as mData..mHeight");
+// TPW_PORT_FIX host32 SSpriteEngineData | Mac: 0x18 bytes, the pixels word and the texture word 4 bytes each | Port: the sizes are stated by the pointer width: 0x20 and 0x10 on a 64-bit host (as before) and 0x18 and 0xc on a 32-bit one, where the object is the Mac's own layout | Why: the assertions held only the 64-bit sums, so a 32-bit build stopped at them
+static_assert(sizeof(SSpriteEngineData) == 2 * sizeof(void*) + 4 + 6 * 2, "the host sprite: two pointers, a float and six halfwords");
+static_assert(sizeof(SSpriteEngineData::SurfaceWords) == sizeof(void*) + 4 + 2 * 2, "mWords covers the same four words as mData..mHeight");
 
 // One instance of a sprite (0x44 bytes on the Mac; trivial destructor: the engine frees
 // it with operator delete only).

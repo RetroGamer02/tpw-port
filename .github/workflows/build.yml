@@ -476,6 +476,33 @@ jobs:
   # (unshare -n: no interface but the loopback). libclang-18-dev is for the platform tests' slicer, mesa-vulkan-drivers
   # and libvulkan1 for the renderer test (lavapipe and the loader), glslang-tools for the shader check. Then the launcher
   # as the Flatpak bundle, installed, started and installed again by install.sh --flatpak.
+  # 32-bit x86 (docs/32bit.md). The translation compiles for a 32-bit host with every size and offset it asserts, the launcher
+  # links as a 32-bit program, and the tests that run on a 32-bit Linux pass. The 32-bit program cannot be played here (no game
+  # data, no display): this keeps what has been made to work from breaking. Windows and the Macs have no 32-bit build.
+  linux-32bit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install the 32-bit toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-multilib cmake make python3
+      - name: Every translated source compiles at 32 and 64 bits
+        run: devtools/check_32bit.sh
+      - name: Build the launcher for 32-bit x86
+        run: |
+          cmake -S . -B build32 -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32 \
+                -DCMAKE_SYSTEM_PROCESSOR=i686 -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF
+          cmake --build build32 --target tpw_launcher -j 4
+          file build32/tpw_launcher | grep -q "ELF 32-bit"
+      - name: Tests
+        run: |
+          cmake --build build32 --target tpw_host_ref_count tpw_host_cell_id_lookup tpw_host_fly_zone tpw_host_ground_pool tpw_host_divide
+          ctest --test-dir build32 --output-on-failure -R "^(ref_count|cell_id_lookup|fly_zone|ground_pool|host_divide)$"
+
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 120

@@ -33,6 +33,7 @@
 #include "ParkMessages.h"
 #include "ParkTime.h"
 #include "platform/arena.h"
+#include "arena_ownership.h"
 #include "platform/macdoze.h"
 #include "ppc_math.h"
 #include "RideDB.h"
@@ -719,7 +720,7 @@ void CThingArrayEntry::FreeMe() {
     mPrevUsed = nullptr;
     mNextFree = gFreeThingHead;
     gFreeThingHead = this;
-    if (tpw::InArena(mThing)) tpw::ArenaFree(mThing);
+    if (tpw::ArenaOwns(mThing)) tpw::ArenaFree(mThing);
     else ::operator delete(mThing);
     mThing = nullptr;
 }

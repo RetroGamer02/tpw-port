@@ -14,6 +14,15 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -ffp-contract=off -fwrapv)
+# A 32-bit x86 host: the translation relies on exact IEEE float and double results (as -ffp-contract=off does), and the x87 unit
+# rounds in extended precision, so the arithmetic goes through SSE2 (the same as every x86-64 build).
+if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(i[3-6]86|x86|X86|AMD64|x86_64)$")
+  add_compile_options(-msse2 -mfpmath=sse)
+  if(WIN32)
+    # 32-bit Windows has no unwind tables for the crash log to walk (platform/host_win.cpp): it follows the saved-EBP chain.
+    add_compile_options(-fno-omit-frame-pointer)
+  endif()
+endif()
 add_compile_definitions(TPW_PORT_FIX)
 set(TPW_PORT_FIX ON)   # the fixes are always on here: the ctest checks of the fixes (if(TPW_PORT_FIX) below) and the mods
 # The mods the launcher is built with (platform/mods.cmake): the tpw-mods submodule. Without it the build has no mods.
@@ -69,6 +78,7 @@ file(GLOB_RECURSE TPW_OVERRIDE_HEADERS CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURREN
      ${CMAKE_CURRENT_SOURCE_DIR}/overrides/include/* ${CMAKE_CURRENT_SOURCE_DIR}/overrides/platform/*.h)
 # The fixes' own headers, which tpw-decomp has no copy of (export_split.py's port_only_header): their override is the header.
 set(TPW_PORT_ONLY_HEADERS
+    include/arena_ownership.h
     include/CellIdLookup.h
     include/EntertainerSecondActs.h
     include/FlyZone.h
@@ -418,10 +428,42 @@ if(TPW_BUILD_LAUNCHER AND (OpenGL_FOUND OR TPW_LINUX OR ANDROID) AND Python3_FOU
     # generator; the part of glibc that is linked statically into every program (libc_nonshared.a: atexit, among others)
     # is read as a static library, so that its functions get no stand-in.
     set(TPW_STUB_SYSLIBS)
-    execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libc_nonshared.a OUTPUT_VARIABLE tpw_libc_nonshared
-                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    if(EXISTS "${tpw_libc_nonshared}")
+    # A library of the machine the program is built FOR, as the compiler (with the flags of this build, -m32 among them) finds it.
+    separate_arguments(tpw_target_flags NATIVE_COMMAND "${CMAKE_CXX_FLAGS}")
+    function(tpw_target_library out name)
+      execute_process(COMMAND ${CMAKE_CXX_COMPILER} ${tpw_target_flags} -print-file-name=${name} OUTPUT_VARIABLE path
+                      OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+      if(IS_ABSOLUTE "${path}" AND EXISTS "${path}")
+        set(${out} "${path}" PARENT_SCOPE)
+      else()
+        set(${out} "" PARENT_SCOPE)
+      endif()
+    endfunction()
+    tpw_target_library(tpw_libc_nonshared libc_nonshared.a)
+    if(tpw_libc_nonshared)
       set(TPW_STUB_SYSLIBS --provides ${tpw_libc_nonshared})
+    endif()
+    # The generator asks the libraries of the machine it runs on (dlsym) whether they define a symbol, which holds while the
+    # program is built for that machine. A 32-bit program built on a 64-bit machine is not: the generator's Python is 64-bit and
+    # sees 64-bit libraries, where a name that mentions a size_t or a long is mangled another way, so it would stand in for
+    # (define) what the 32-bit C++ runtime defines, and the link would fail with each symbol defined twice. Then the target's
+    # libraries are read as files, as the Android build does.
+    execute_process(COMMAND ${Python3_EXECUTABLE} -c "import struct; print(struct.calcsize('P'))" OUTPUT_VARIABLE tpw_python_bytes
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(tpw_python_bytes AND NOT tpw_python_bytes EQUAL CMAKE_SIZEOF_VOID_P)
+      list(APPEND TPW_STUB_SYSLIBS --no-host-libs)
+      foreach(lib libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libgcc_s.so.1 libstdc++.so.6)
+        tpw_target_library(tpw_lib ${lib})
+        if(tpw_lib)
+          list(APPEND TPW_STUB_SYSLIBS --dynamic-provides ${tpw_lib})
+        endif()
+      endforeach()
+      foreach(lib libstdc++.a libgcc.a libgcc_eh.a)
+        tpw_target_library(tpw_lib ${lib})
+        if(tpw_lib)
+          list(APPEND TPW_STUB_SYSLIBS --provides ${tpw_lib})
+        endif()
+      endforeach()
     endif()
   else()
     set(TPW_STUB_SYSLIBS --syslib libGL.so.1)
@@ -656,6 +698,13 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
   target_link_libraries(tpw_host_ref_count PRIVATE Threads::Threads)
   if(TPW_PORT_FIX)
     add_test(NAME ref_count COMMAND tpw_host_ref_count)
+  endif()
+  # The Mac's answers to the divisions an x86 traps (platform/host_linux.cpp): every div and idiv form the handler decodes, on
+  # 32-bit x86 as on x86-64. Linux only; on another processor the program has nothing to trap and passes.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(tpw_host_divide ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_divide.cpp ${CMAKE_CURRENT_SOURCE_DIR}/platform/host_linux.cpp)
+    target_include_directories(tpw_host_divide PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/platform ${CMAKE_CURRENT_SOURCE_DIR}/platform/linux ${TPW_DECOMP_DIR}/platform)
+    add_test(NAME host_divide COMMAND tpw_host_divide)
   endif()
   # The launcher's "W A S D move the camera" (the port's fix wasd-camera, include/port_wasd.h): which camera key each of the four
   # presses, over the park and in first person, on another layout and with a modifier. The original has no such function, so

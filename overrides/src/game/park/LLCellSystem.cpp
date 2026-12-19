@@ -268,7 +268,10 @@ void LLCC_SystemSetModeNR(int32_t mode, bool flag) {
 // the CDynamicMesh itself, its texture set, entry and mesh set are native records that point into the block.
 
 // The records the other units hold by value or allocate (src/RideInstance.cpp, include/ui_DrawObject.h) keep their host sizes.
-static_assert(sizeof(tag_sDMeshSet) == 112 && sizeof(sDMeshEntry) == 56, "the host sizes of the mesh set and its entry");
+// TPW_PORT_FIX host32 mesh set sizes | Mac: 0x40 bytes for the set and 0x30 for the entry | Port: the host sizes by the pointer width: 112 and 56 on a 64-bit host (as before), 64 and 48 on a 32-bit one, which are the Mac's | Why: the assertion held only the 64-bit sizes
+static_assert(sizeof(void*) == 8 ? (sizeof(tag_sDMeshSet) == 112 && sizeof(sDMeshEntry) == 56)
+                                 : (sizeof(tag_sDMeshSet) == 64 && sizeof(sDMeshEntry) == 48),
+              "the host sizes of the mesh set and its entry");
 
 // ---- LLCellSystem.cpp
 

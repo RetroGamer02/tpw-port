@@ -1209,8 +1209,8 @@ linux_compiler() { # [after]
 
 check_linux() {
     case "$(uname -m)" in
-        x86_64 | aarch64 | arm64) ;;
-        *) die "This needs a 64-bit Linux on an x86-64 or Arm (AArch64) processor; this one is $(uname -m)." ;;
+        x86_64 | aarch64 | arm64 | i386 | i486 | i586 | i686) ;;   # 32-bit x86: docs/32bit.md
+        *) die "This needs Linux on an x86-64, 32-bit x86 or Arm (AArch64) processor; this one is $(uname -m)." ;;
     esac
     distro=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"' | sed -n '1p')
     [ -n "$distro" ] || distro="an unknown distribution"
