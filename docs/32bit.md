@@ -30,7 +30,7 @@ The Windows build runs on Windows (`build.cmd` -> `devtools/win/build.ps1`) and 
 
 | Where | What |
 | --- | --- |
-| `overrides/platform/arena.cpp`, `overrides/include/arena_ownership.h` | On a 32-bit host the arena is the heap with its base at 0, so a `Ptr32`'s offset is the block's address (and the 32-bit word `gMslMacAddressHigh` = 0 names). `InArena` means 32-bit-addressable; `ArenaOwns` uses a fixed hash registry (linked through the otherwise-unused header word) to identify exact live `ArenaAlloc` blocks without allocating memory. The free span that starts at `0xF0000000` is reserved, because `online.cpp` keeps those words for its table handles. |
+| `overrides/platform/arena.cpp`, `overrides/include/arena_ownership.h` | On a 32-bit host the arena is the heap with its base at 0, so a `Ptr32`'s offset is the block's address. `InArena` is an address below `0xF0000000` (from there up a word is a table handle, as on a 64-bit host); `ArenaOwns` is whether the arena allocated a block (a lock-free bitmap: one bit for each 16-byte granule, 3-5 ns whatever the number of blocks), and is what every `delete` that picks between the arena and the heap asks. The free span that starts at `0xF0000000` is reserved. |
 | `overrides/include/TPCoaster.h`, `CoasterPylon.cpp` | `TPW_HOST32(...)` declares a filler only on a 32-bit host, where the 64-bit layout got its padding from alignment. |
 | `tb_starfield.h`, `World.h`, `tb_drawprimitive.h`, `tb_rendermemory.h`, `ActionRecorder.cpp`, `LLCellSystem.cpp` | Size assertions and byte-array fillers stated by `sizeof(void*)`. |
 | `platform/online_slots.cpp` | The representation's size assertion. |
@@ -48,7 +48,7 @@ sizes and offsets of the edited records, before and after, is identical at 64 bi
   above it).
 * The launcher builds and links for 32-bit Linux (`cmake -DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32 -DCMAKE_SYSTEM_PROCESSOR=i686`),
   with SDL3, FFmpeg, libjpeg and zlib built from the tree, and starts (`tpw_launcher --help`). The tests `ref_count`,
-  `cell_id_lookup`, `fly_zone`, `ground_pool` and `host_divide` pass as 32-bit programs.
+  `cell_id_lookup`, `fly_zone`, `ground_pool`, `host_divide` and `host_arena` pass as 32-bit programs.
 * `tests/host_divide.cpp`: every kind of `div` and `idiv` the Linux handler decodes (register, memory with 1- and 4-byte
   displacements, absolute, scaled index; 8, 16 and 32 bits; 64 on x86-64), by zero and `INT_MIN / -1`. Run against the
   handler as it was, it ends with SIGFPE on a 32-bit x86 host, which is the crash it prevents.
@@ -85,3 +85,23 @@ PowerPC answers a division by zero with a value, as AArch64 does.
 
 * A block freed twice is caught only until the heap hands the memory out again.
 * A fresh block is not guaranteed to be zero (the 64-bit arena's first-use pages are). `ArenaAllocZeroed` is.
+
+## Who made a block (`ArenaOwns`)
+
+On a 64-bit host `InArena(p)` says both that `p` can be a Ptr32 and that the arena made it, because the arena is one range. On a
+32-bit host the arena is the heap, so the first is true of every address below `0xF0000000` and the second needs its own
+question: **`ArenaOwns(p)`**, whether `ArenaAlloc` made the block at `p`. Every `delete` that chooses between the arena and
+the heap asks it: the global `operator delete` of `platform/msl_runtime.cpp` (so every `delete` of the program),
+`InterfaceWindow` and `lobby`'s operator delete, `CThingArrayEntry::FreeMe`, and the `AnyDelete` of the Msl and game shim glue.
+Without it a heap block is handed to `ArenaFree`, which stops the program. A site that only turns a pointer into a word, or the
+word back, needs `InArena` (those are the same on a 32-bit host, with the base at 0); `InArena` stays false from `0xF0000000`
+up so that a stack variable or a library's data is given a table handle as on a 64-bit host.
+
+`ArenaOwns` is a bitmap of the live blocks (one bit for each 16-byte granule, leaves made on first use), two loads, no lock
+and no allocation: it is asked of every `delete`, so its cost must not depend on how many blocks are live (a hashed list of
+1024 chains took 65 microseconds a question at 500,000 blocks; the bitmap takes 3-5 nanoseconds at any number).
+`tests/host_arena.cpp` checks that, the threads, and that a bad free stops the program.
+
+**Not covered by a check:** a block below 4 GB that the arena did not make and that reaches `GameShimGlue`/`MslContainerGlue`'s
+`AnyDelete` is left alone, as on a 64-bit host (where it is a truncated address); on a 32-bit host that can be a real heap block,
+which is then leaked and not freed.

@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #include <vector>
 #include "log_file.h"   // the failure reports go to the log file too
@@ -41,7 +42,7 @@ constexpr uint32_t kLive = 0x4c495645, kFree = 0x46524545;
 
 struct Header {
     uint64_t size;     // what the caller asked for
-    uint32_t bin;      // next header in the ownership registry (a 32-bit address); no size class here
+    uint32_t bin;      // unused here (the 64-bit arena's size class)
     uint32_t state;    // kLive or kFree
 };
 static_assert(sizeof(Header) == kHeader, "arena block header");
@@ -93,44 +94,65 @@ void ReserveTop() {
     if (good != 0) TryReserveTop(good);
 }
 
-// Never destroyed: the game's global objects free arena blocks from their destructors while the program exits.
-std::mutex& gLock = *new std::mutex;
-size_t gLive = 0;   // the sizes asked for in the live blocks
-size_t gPeak = 0;   // the most gLive has been
+std::atomic<size_t> gLive{0};   // the sizes asked for in the live blocks
+std::atomic<size_t> gPeak{0};   // the most gLive has been
 
-// InArena means that a pointer fits the 32-bit pointer model, not that ArenaAlloc made it. Track exact live allocations
-// separately so the global operator delete can distinguish these blocks from ordinary malloc/new allocations. The link
-// occupies Header::bin, which is otherwise unused on this host; the registry itself never allocates and cannot recurse
-// through operator new.
-constexpr size_t kRegistryBuckets = 1024;
-static_assert((kRegistryBuckets & (kRegistryBuckets - 1)) == 0, "registry bucket count is a power of two");
-Header* gRegistry[kRegistryBuckets] = {};
+// InArena means that a pointer fits the 32-bit pointer model, not that ArenaAlloc made it. Who made a block is what the global
+// operator delete, the deletes of the classes that keep arena blocks and the like have to know, and it is asked of every
+// block the program deletes: ArenaOwns. The live blocks are a bitmap of the 4 GB address space, one bit for each 16-byte
+// granule (a block starts on one), in leaves of 4096 bits (512 bytes; 64 KB of address space) that are made when a block first
+// lands there and kept. A question is two loads and takes no lock, and cannot allocate, so it is safe in operator delete
+// itself; a block is marked live after its header is written and unmarked before its storage goes back to the heap. The
+// bitmap of a heap of 1 GB is at most 8 MB, and as much as the blocks are spread.
+constexpr size_t kLeafBits = 4096;
+constexpr size_t kLeafWords = kLeafBits / 32;
+struct Leaf { std::atomic<uint32_t> bits[kLeafWords]; };
+std::atomic<Leaf*> gLeaves[65536];   // zero from the start: one for each 64 KB of the address space
 
-size_t RegistryBucket(const void* block) {
-    return (reinterpret_cast<uintptr_t>(block) >> 4) & (kRegistryBuckets - 1);
-}
-Header* RegistryNext(const Header* header) {
-    return reinterpret_cast<Header*>(static_cast<uintptr_t>(header->bin));
-}
-void SetRegistryNext(Header* header, Header* next) {
-    header->bin = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(next));
-}
-Header* FindBlockLocked(const void* block, Header** previousOut = nullptr) {
-    Header* previous = nullptr;
-    for (Header* header = gRegistry[RegistryBucket(block)]; header != nullptr; header = RegistryNext(header)) {
-        if (reinterpret_cast<const uint8_t*>(header) + kHeader == block) {
-            if (previousOut != nullptr) *previousOut = previous;
-            return header;
+inline size_t LeafOf(uintptr_t address) { return address >> 16; }
+inline size_t WordOf(uintptr_t address) { return ((address >> 4) & (kLeafBits - 1)) >> 5; }
+inline uint32_t MaskOf(uintptr_t address) { return uint32_t(1) << ((address >> 4) & 31); }
+
+// false if the leaf could not be made (the address space is used up).
+bool MarkLive(uintptr_t address) {
+    std::atomic<Leaf*>& slot = gLeaves[LeafOf(address)];
+    Leaf* leaf = slot.load(std::memory_order_acquire);
+    if (leaf == nullptr) {
+        Leaf* made = static_cast<Leaf*>(std::calloc(1, sizeof(Leaf)));
+        if (made == nullptr) return false;
+        if (slot.compare_exchange_strong(leaf, made, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            leaf = made;
+        } else {
+            std::free(made);   // another thread made it first: leaf holds that one
         }
-        previous = header;
     }
-    if (previousOut != nullptr) *previousOut = nullptr;
-    return nullptr;
+    leaf->bits[WordOf(address)].fetch_or(MaskOf(address), std::memory_order_release);
+    return true;
+}
+
+// Whether the block was live; it is not afterwards (so of two frees of one block at once, one is told).
+bool UnmarkLive(uintptr_t address) {
+    Leaf* leaf = gLeaves[LeafOf(address)].load(std::memory_order_acquire);
+    if (leaf == nullptr) return false;
+    return (leaf->bits[WordOf(address)].fetch_and(~MaskOf(address), std::memory_order_acq_rel) & MaskOf(address)) != 0;
+}
+
+bool IsLive(uintptr_t address) {
+    const Leaf* leaf = gLeaves[LeafOf(address)].load(std::memory_order_acquire);
+    return leaf != nullptr && (leaf->bits[WordOf(address)].load(std::memory_order_acquire) & MaskOf(address)) != 0;
 }
 
 [[noreturn]] void Fail(const char* what, const void* address) {
     ::tpw::LogRawF("arena: %s (%p)\n", what, address);
     std::abort();
+}
+
+void ReleaseRaw(void* raw) {
+#ifdef _WIN32
+    _aligned_free(raw);
+#else
+    std::free(raw);
+#endif
 }
 
 }  // namespace
@@ -149,28 +171,26 @@ void* ArenaAlloc(size_t size) {
     if (posix_memalign(&raw, 16, total) != 0) raw = nullptr;
 #endif
     if (raw == nullptr) return nullptr;   // the address space is used up
-    // The fallback of ReserveTop: a block that reaches the table handles' range is refused, as a full arena refuses.
+    // The fallback of ReserveTop: a block that reaches the table handles' range is refused, as a full arena refuses. (Written so
+    // that no sum can wrap around 4 GB.)
     const uintptr_t rawAddress = reinterpret_cast<uintptr_t>(raw);
     if (rawAddress >= kTopBase || total > kTopBase - rawAddress) {
-#ifdef _WIN32
-        _aligned_free(raw);
-#else
-        std::free(raw);
-#endif
+        ReleaseRaw(raw);
         return nullptr;
     }
     Header* header = static_cast<Header*>(raw);
     header->size = size;
+    header->bin = 0;
     header->state = kLive;
-    {
-        std::lock_guard<std::mutex> lock(gLock);
-        const size_t bucket = RegistryBucket(reinterpret_cast<uint8_t*>(header) + kHeader);
-        SetRegistryNext(header, gRegistry[bucket]);
-        gRegistry[bucket] = header;
-        gLive += size;
-        if (gLive > gPeak) gPeak = gLive;
+    uint8_t* block = reinterpret_cast<uint8_t*>(header) + kHeader;
+    if (!MarkLive(reinterpret_cast<uintptr_t>(block))) {
+        ReleaseRaw(raw);
+        return nullptr;
     }
-    return reinterpret_cast<uint8_t*>(header) + kHeader;
+    const size_t live = gLive.fetch_add(size, std::memory_order_relaxed) + size;
+    size_t peak = gPeak.load(std::memory_order_relaxed);
+    while (live > peak && !gPeak.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
+    return block;
 }
 
 void* ArenaAllocZeroed(size_t size) {
@@ -182,58 +202,38 @@ void* ArenaAllocZeroed(size_t size) {
 void ArenaFree(void* block) {
     if (block == nullptr) return;
     if ((reinterpret_cast<uintptr_t>(block) & 15) != 0) Fail("freeing a block that is not from the arena", block);
-    Header* header = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(gLock);
-        Header* previous = nullptr;
-        header = FindBlockLocked(block, &previous);
-        if (header == nullptr)
-            Fail("freeing what is not a block", block);
-        // Remove it before returning its storage to malloc: a concurrent ownership query must not claim a freed block.
-        Header* next = RegistryNext(header);
-        if (previous != nullptr) SetRegistryNext(previous, next);
-        else gRegistry[RegistryBucket(block)] = next;
-        SetRegistryNext(header, nullptr);
-        if (header->state != kLive) Fail(header->state == kFree ? "block freed twice" : "freeing what is not a block", block);
-        header->state = kFree;
-        gLive -= static_cast<size_t>(header->size);
-    }
-#ifdef _WIN32
-    _aligned_free(header);
-#else
-    std::free(header);
-#endif
+    // Only a live block has a header to read: of what was never a block, or was freed, nothing before it is touched.
+    if (!UnmarkLive(reinterpret_cast<uintptr_t>(block))) Fail("freeing what is not a live block (never one, or freed twice)", block);
+    Header* header = reinterpret_cast<Header*>(static_cast<uint8_t*>(block) - kHeader);
+    header->state = kFree;
+    gLive.fetch_sub(static_cast<size_t>(header->size), std::memory_order_relaxed);
+    ReleaseRaw(header);
 }
 
 size_t ArenaSize(const void* block) {
-    if (block == nullptr || (reinterpret_cast<uintptr_t>(block) & 15) != 0)
+    if (block == nullptr || (reinterpret_cast<uintptr_t>(block) & 15) != 0 || !IsLive(reinterpret_cast<uintptr_t>(block)))
         Fail("size of what is not a live block", block);
-    std::lock_guard<std::mutex> lock(gLock);
-    const Header* header = FindBlockLocked(block);
-    if (header == nullptr || header->state != kLive) Fail("size of what is not a live block", block);
-    return static_cast<size_t>(header->size);
+    return static_cast<size_t>(reinterpret_cast<const Header*>(static_cast<const uint8_t*>(block) - kHeader)->size);
 }
 
 bool ArenaOwns(const void* address) {
-    if (address == nullptr || (reinterpret_cast<uintptr_t>(address) & 15) != 0) return false;
-    std::lock_guard<std::mutex> lock(gLock);
-    const Header* header = FindBlockLocked(address);
-    return header != nullptr && header->state == kLive;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(address);
+    return a != 0 && (a & 15) == 0 && IsLive(a);
 }
 
-bool InArena(const void* address) { return address != nullptr; }   // every address is, with the base at 0
+// An address a 32-bit word can stand for as a pointer: the 64-bit arena is 0xF0000000 bytes and every word from there up is a table
+// handle (online.cpp), so with the base at 0 it is the address below 0xF0000000. A stack variable or a library's data (a 32-bit
+// process on a 64-bit system has both above it) is not, and is given a handle as it is on a 64-bit host.
+bool InArena(const void* address) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(address);
+    return a != 0 && a < kTopBase;
+}
 
 uint32_t ArenaOffset(const void* address) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(address)); }
 
-size_t ArenaLiveBytes() {
-    std::lock_guard<std::mutex> lock(gLock);
-    return gLive;
-}
+size_t ArenaLiveBytes() { return gLive.load(std::memory_order_relaxed); }
 
-size_t ArenaHighWater() {
-    std::lock_guard<std::mutex> lock(gLock);
-    return gPeak;
-}
+size_t ArenaHighWater() { return gPeak.load(std::memory_order_relaxed); }
 
 }  // namespace tpw
 #else   // 64-bit host: the reserved range below

@@ -699,6 +699,12 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
   if(TPW_PORT_FIX)
     add_test(NAME ref_count COMMAND tpw_host_ref_count)
   endif()
+  # Who made a block (ArenaOwns) and what an address can be (InArena): every delete of the program asks, on a 32-bit host (where
+  # the arena is the heap) among them. Links the arena of the port's override, as the launcher does.
+  add_executable(tpw_host_arena ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_arena.cpp ${CMAKE_CURRENT_SOURCE_DIR}/overrides/platform/arena.cpp)
+  target_include_directories(tpw_host_arena PRIVATE ${TPW_INCLUDE_DIR} ${TPW_DECOMP_DIR}/platform)
+  target_link_libraries(tpw_host_arena PRIVATE Threads::Threads)
+  add_test(NAME host_arena COMMAND tpw_host_arena)
   # The Mac's answers to the divisions an x86 traps (platform/host_linux.cpp): every div and idiv form the handler decodes, on
   # 32-bit x86 as on x86-64. Linux only; on another processor the program has nothing to trap and passes.
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

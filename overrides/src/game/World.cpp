@@ -720,6 +720,7 @@ void CThingArrayEntry::FreeMe() {
     mPrevUsed = nullptr;
     mNextFree = gFreeThingHead;
     gFreeThingHead = this;
+// TPW_PORT_FIX host32 CThingArrayEntry::FreeMe | Mac: a thing is one block | Port: a thing goes back to the arena only if the arena made it | Why: on a 32-bit host InArena only says an address is below the table handles (the arena is the heap), so who allocated a block is asked with ArenaOwns, which is InArena itself on a 64-bit host
     if (tpw::ArenaOwns(mThing)) tpw::ArenaFree(mThing);
     else ::operator delete(mThing);
     mThing = nullptr;
