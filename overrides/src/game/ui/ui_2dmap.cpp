@@ -1423,7 +1423,10 @@ void CUI2DMap::UpdateSpritePosition(CUI2DMapSprite* sprite) {
 
     // the sprites' size is a share of the screen already: the interface size only, not MapScreen
     float scale = half * (At_2<float>(self, 0x5c) * (gPortWideMap ? UI_InterfaceSize() : 1.0f));
-    scale = scale * At_2<float>(sp, 0x24);
+// TPW_PORT_FIX host32 CUI2DMap::UpdateSpritePosition | Mac: the sprite's scale is the float at its 0x24 | Port: read from mF20 + 4, where the constructor stores it | Why: mF20 follows a native pointer, so it is at 0x20 on a 64-bit host and 0x1c on a 32-bit one; reading byte 0x24 there gave an unset value, and one giant map sprite covered the park map and the whole screen
+    float spriteScale;
+    std::memcpy(&spriteScale, &sprite->mF20[4], sizeof(spriteScale));
+    scale = scale * spriteScale;
     sprite->SetScale(scale);
 }
 

@@ -500,8 +500,8 @@ jobs:
           file build32/tpw_launcher | grep -q "ELF 32-bit"
       - name: Tests
         run: |
-          cmake --build build32 --target tpw_host_ref_count tpw_host_cell_id_lookup tpw_host_fly_zone tpw_host_ground_pool tpw_host_divide
-          ctest --test-dir build32 --output-on-failure -R "^(ref_count|cell_id_lookup|fly_zone|ground_pool|host_divide)$"
+          cmake --build build32 --target tpw_host_ref_count tpw_host_cell_id_lookup tpw_host_fly_zone tpw_host_ground_pool tpw_host_divide tpw_host_arena
+          ctest --test-dir build32 --output-on-failure -R "^(ref_count|cell_id_lookup|fly_zone|ground_pool|host_divide|host_arena)$"
 
   linux:
     runs-on: ubuntu-24.04
