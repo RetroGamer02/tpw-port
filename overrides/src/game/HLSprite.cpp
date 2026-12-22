@@ -2,6 +2,7 @@
 
 #define TPW_GLOBE_INIT_REAL 1
 #define TPW_GLOBE_SHOWHIDE_REAL   // the download globe's Show calls the online globe's real Show (0x100ad788), not the inline base
+#include "port_endian.h"
 #include "AdvisorQueue.h"
 #include "analyser.h"
 #include "Bitmap.h"
@@ -96,11 +97,13 @@ void OBJECT_Load(char* path) {
     int32_t count;
     uint32_t recordSize;
     LbFile_Read(file, &magic, 4, nullptr);
-    if (__builtin_bswap32(magic) != 0x5f4a424fu) return;
+
+// TPW_PORT_FIX ppc OBJECT_Load | Mac: big-endian, no byte reversal | Port: reverses on a little-endian host only (include/port_endian.h) | Why: the file is big-endian, so a big-endian host reads its words as they are
+    if (tpw::BigEndian32(magic) != 0x5f4a424fu) return;
     LbFile_Read(file, &count, 4, nullptr);
-    count = static_cast<int32_t>(__builtin_bswap32(static_cast<uint32_t>(count)));
+    count = static_cast<int32_t>(tpw::BigEndian32(static_cast<uint32_t>(count)));
     LbFile_Read(file, &recordSize, 4, nullptr);
-    recordSize = __builtin_bswap32(recordSize);
+    recordSize = tpw::BigEndian32(recordSize);
     for (int32_t n = 0; n < count; ++n) {
         int32_t rec[15];
         std::memset(rec, 0, sizeof(rec));
@@ -110,7 +113,7 @@ void OBJECT_Load(char* path) {
         } else {
             LbFile_Read(file, rec, recordSize, nullptr);
         }
-        for (int32_t& word : rec) word = static_cast<int32_t>(__builtin_bswap32(static_cast<uint32_t>(word)));
+        for (int32_t& word : rec) word = static_cast<int32_t>(tpw::BigEndian32(static_cast<uint32_t>(word)));
         // rec[0] 0x58 type, [1] 0x5c bank flag, [2] 0x60 event, [3] 0x64 x, [4] 0x68 y, [5] 0x6c z, [6] 0x70, [7] 0x74, [8] 0x78
         switch (rec[0]) {
         case 1:

@@ -1,5 +1,6 @@
 // DrawPrimitiveOpenGL.cpp: guessed name (the binary has no __sinit for this file): a contiguous range of free functions, named after what they do.
 
+#include "port_endian.h"
 #include "platform/indirectx.h"
 #include "platform/opengl.h"
 #include "platform/samsutils.h"
@@ -166,6 +167,8 @@ constexpr uint16_t kTwoTriangles[6] = {0, 2, 1, 0, 3, 2};   // 0x10052148, 0x100
 // order, which on the Mac is red first. The host is little-endian, so the words are turned
 // into the Mac's memory order for the draw and turned back after it (twice is the identity).
 void ReverseColourBytes(uint8_t* vertices, uint32_t count) {
+// TPW_PORT_FIX ppc ReverseColourBytes | Mac: big-endian, no byte reversal | Port: reverses on a little-endian host only (include/port_endian.h) | Why: a big-endian host already has the colour bytes in the order OpenGL reads them
+    if (tpw::kBigEndianHost) return;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t words[2];
         uint8_t* colours = vertices + static_cast<size_t>(kVertexStride) * i + 0x10;

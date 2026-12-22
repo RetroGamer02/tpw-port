@@ -79,6 +79,7 @@ file(GLOB_RECURSE TPW_OVERRIDE_HEADERS CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURREN
 # The fixes' own headers, which tpw-decomp has no copy of (export_split.py's port_only_header): their override is the header.
 set(TPW_PORT_ONLY_HEADERS
     include/arena_ownership.h
+    include/port_endian.h
     include/CellIdLookup.h
     include/EntertainerSecondActs.h
     include/FlyZone.h

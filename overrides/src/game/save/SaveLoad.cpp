@@ -1,5 +1,6 @@
 // SaveLoad.cpp: name proven by __sinit_SaveLoad_cpp in the main application.
 
+#include "port_endian.h"
 #include "ActionRecorder.h"
 #include "Advisor.h"
 #include "AdvisorScoring.h"
@@ -1678,7 +1679,8 @@ int32_t CSaveLoad::SaveHeader(void* file, CSaveLoadHeader* header) {
     if (!LbFile_Write(file, rides, 0x100, &written).Succeeded() || written != 0x100) return 0;
 
     // (the key goes out as the Mac holds it, most significant byte first)
-    uint32_t key = __builtin_bswap32(gSaveFileKey);
+// TPW_PORT_FIX ppc CSaveLoad save key | Mac: big-endian, no byte reversal | Port: reverses on a little-endian host only (include/port_endian.h) | Why: the park file holds the key most significant byte first
+    uint32_t key = tpw::BigEndian32(gSaveFileKey);
     if (!LbFile_Write(file, &key, 4, &written).Succeeded() || written != 4) return 0;
 
     uint32_t flag = header != nullptr ? 1u : 0u;   // (little endian in the file: the host's own order)

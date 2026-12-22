@@ -6,6 +6,7 @@
 #   devtools/check_32bit.sh            both widths
 #   devtools/check_32bit.sh -m32       one width
 #   JOBS=4 devtools/check_32bit.sh     files compiled at once (default: the number of cores)
+#   CXX=powerpc-linux-gnu-g++ devtools/check_32bit.sh -mcpu=750     big-endian PowerPC
 #
 # Exit status 0 only if no file fails. It checks what the compiler can: the size and offset assertions of the records, and
 # every cast and constant. It does not run anything (docs/32bit.md lists what still needs a 32-bit machine).
@@ -30,7 +31,7 @@ status=0
 for w in "${widths[@]}"; do
   one() {
     f="$1"; w="$2"
-    g++ "$w" -std=c++17 -fsyntax-only -w -fwrapv -ffp-contract=off -DTPW_PORT_FIX \
+    ${CXX:-g++} "$w" -std=c++17 -fsyntax-only -w -fwrapv -ffp-contract=off -DTPW_PORT_FIX \
         -I"$work/inc" -I"$work/inc/platform" -I"$root/tpw-decomp/platform" -I"$(dirname "$f")" "$f" >"$f.log" 2>&1 \
       || echo "FAIL $f"
   }
