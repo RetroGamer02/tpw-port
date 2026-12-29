@@ -25,6 +25,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(i[3-6]86|x8
 endif()
 add_compile_definitions(TPW_PORT_FIX)
 set(TPW_PORT_FIX ON)   # the fixes are always on here: the ctest checks of the fixes (if(TPW_PORT_FIX) below) and the mods
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)   # compile_commands.json, for ctest "bundled_header_folders"
 # The mods the launcher is built with (platform/mods.cmake): the tpw-mods submodule. Without it the build has no mods.
 set(TPW_MODS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/mods CACHE PATH "The tpw-mods folder whose mods the launcher is built with")
 # The WIN32 parts of this file: Windows port contributed by samueleagle91 (tpw-port PR #1).
@@ -259,6 +260,20 @@ if(TPW_BUILD_LAUNCHER AND (OpenGL_FOUND OR TPW_LINUX OR ANDROID) AND Python3_FOU
     set(TPW_ANDROID_SDL_SOURCE_DIR "${tpw_android_sdl_SOURCE_DIR}" CACHE INTERNAL "SDL Java sources for packaging")
   else()
     add_subdirectory(third_party/SDL3 SDL3 EXCLUDE_FROM_ALL)
+    # SDL names two folders of its own as -idirafter (the EGL and GLES headers it brings) and -isystem ones (the Wayland
+    # protocols' headers it generates), which CPATH's come before: another copy in /usr/local/include would be read in
+    # their place (tpw-port #142). They are made -I ones here, so SDL's own files stay as published. The second goes
+    # through the options, since CMake keeps a folder once named SYSTEM so. ctest "bundled_header_folders" checks it.
+    get_target_property(sdl_options ${TPW_SDL_LIBRARY} COMPILE_OPTIONS)
+    list(FILTER sdl_options EXCLUDE REGEX "-idirafter.*/src/video/khronos")
+    get_target_property(sdl_folders ${TPW_SDL_LIBRARY} INCLUDE_DIRECTORIES)
+    set(sdl_wayland ${CMAKE_CURRENT_BINARY_DIR}/SDL3/wayland-generated-protocols)
+    if(sdl_wayland IN_LIST sdl_folders)
+      list(REMOVE_ITEM sdl_folders ${sdl_wayland})
+      list(APPEND sdl_options "SHELL:-I \"${sdl_wayland}\"")
+    endif()
+    set_target_properties(${TPW_SDL_LIBRARY} PROPERTIES COMPILE_OPTIONS "${sdl_options}" INCLUDE_DIRECTORIES "${sdl_folders}")
+    target_include_directories(${TPW_SDL_LIBRARY} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/SDL3/src/video/khronos)
   endif()
   target_compile_options(${TPW_SDL_LIBRARY} PRIVATE -w)   # SDL's C is not ours to warn about
   file(GLOB TPW_PLATFORM_SOURCES CONFIGURE_DEPENDS platform/*.cpp ${TPW_DECOMP_DIR}/platform/*.cpp)
@@ -340,7 +355,7 @@ if(TPW_BUILD_LAUNCHER AND (OpenGL_FOUND OR TPW_LINUX OR ANDROID) AND Python3_FOU
 
   add_library(tpw_launcher_objects OBJECT launcher/main.cpp launcher/app_bundle.cpp launcher/app_icon.cpp launcher/app_icon_standin.cpp launcher/asset_packs.cpp
               launcher/game_app.cpp launcher/game_app_mac.cpp launcher/game_app_win.cpp launcher/installed_icon.cpp launcher/pending_manual.cpp launcher/ps1_refresh.cpp launcher/tpi_refresh.cpp
-              launcher/static_init.cpp launcher/startup.cpp launcher/sam_originals.cpp)
+              launcher/static_init.cpp launcher/startup.cpp launcher/sam_originals.cpp launcher/window_state.cpp)
   if(ANDROID)
     target_sources(tpw_launcher_objects PRIVATE launcher/android/android_main.cpp launcher/android/android_import.cpp
                    platform/android/interface_scale.cpp platform/android/mobile_controls.cpp)
@@ -618,6 +633,23 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
   elseif(TPW_PORT_FIX)
     add_test(NAME sound_pools COMMAND tpw_host_sound_pools)
   endif()
+  # Two MPEG decoders at work on two threads at once (a new sound's first pull on the game's thread, the sounds already playing
+  # on SDL's audio thread; a crash report from a Linux player): each gives the samples it gives alone; and a layer II step
+  # without a group table is a silent band, not a read through a null pointer. The program builds the whole decoder of its src
+  # files (tests/host_sound_mpeg_threads_keep.cmake). The original's work areas are shared by all decoders (the Mac decoded one
+  # sample at a time), so ctest runs it only with the port's fixes; a build without them makes it, and it fails.
+  add_executable(tpw_host_sound_mpeg_threads ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_sound_mpeg_threads.cpp)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/tests/host_sound_mpeg_threads_keep.cmake)
+  list(TRANSFORM TPW_SOUND_MPEG_THREADS_SOURCES PREPEND ${TPW_DECOMP_DIR}/src/)
+  target_sources(tpw_host_sound_mpeg_threads PRIVATE ${TPW_SOUND_MPEG_THREADS_SOURCES})
+  target_include_directories(tpw_host_sound_mpeg_threads PRIVATE ${TPW_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/platform ${TPW_DECOMP_DIR}/platform)
+  target_link_libraries(tpw_host_sound_mpeg_threads PRIVATE Threads::Threads)
+  tpw_slice(TARGET tpw_host_sound_mpeg_threads NAME sound_mpeg_threads KEEP ${TPW_SOUND_MPEG_THREADS_KEEP})
+  if(tpw_platform_tests_skipped)
+    set_target_properties(tpw_host_sound_mpeg_threads PROPERTIES EXCLUDE_FROM_ALL ON)
+  elseif(TPW_PORT_FIX)
+    add_test(NAME sound_mpeg_threads COMMAND tpw_host_sound_mpeg_threads)
+  endif()
   # The PCM samples of a streaming bank played by an endless sentence, the bank's file left at its end (the crash in Land of
   # Invention): each sample's own bytes, no read past the pull buffer, the chain of one pull bounded. The program builds only
   # the pipes' and codecs' functions of their src files (tests/host_sound_wavfile_keep.cmake). The original reads from the
@@ -690,6 +722,18 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
     set_target_properties(tpw_host_map_quit PROPERTIES EXCLUDE_FROM_ALL ON)
   elseif(TPW_PORT_FIX)
     add_test(NAME map_quit COMMAND tpw_host_map_quit)
+  endif()
+  # The colours of the sky's cloud layers (yellow or magenta clouds): each grid point has the colour of its pixel of the
+  # sky's colour picture. The program builds the real converter and only CSky::InitColors of src/engine/tb_sky.cpp. The
+  # original draws them so too, so ctest runs it with and without the port's fixes.
+  add_executable(tpw_host_sky_colours ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_sky_colours.cpp ${TPW_DECOMP_DIR}/src/engine/tb_sky.cpp
+                 ${TPW_DECOMP_DIR}/platform/upixels.cpp)
+  target_include_directories(tpw_host_sky_colours PRIVATE ${TPW_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/platform ${TPW_DECOMP_DIR}/platform)
+  tpw_slice(TARGET tpw_host_sky_colours NAME sky_colours SOURCES engine/tb_sky.cpp KEEP __ZN4CSky10InitColorsEv)   # CSky::InitColors()
+  if(tpw_platform_tests_skipped)
+    set_target_properties(tpw_host_sky_colours PROPERTIES EXCLUDE_FROM_ALL ON)
+  else()
+    add_test(NAME sky_colours COMMAND tpw_host_sky_colours)
   endif()
   # A sound bank's reference count raised by the game and lowered by SDL's audio thread at once: no change lost. The program
   # builds src/bullfrog/TbRefRelease.cpp whole (it holds only the count). The original counts with a plain load and store, so
@@ -1133,6 +1177,14 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
       add_test(NAME unlisted_theme COMMAND tpw_host_unlisted_theme)
     endif()
   endif()
+  # The start-up and loading pictures at every size the game can run at (the port's fix smallres, tests/host_splash_sizes.cpp):
+  # the real src/engine/tb_splash.cpp, whole, the file loader, OpenGL, the clock and the log being the test's stand-ins. Made
+  # only with the port's fixes: the original has only its three sizes. It needs no slicer, so every build has it.
+  if(TPW_PORT_FIX)
+    add_executable(tpw_host_splash_sizes ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_splash_sizes.cpp ${TPW_DECOMP_DIR}/src/engine/tb_splash.cpp)
+    target_include_directories(tpw_host_splash_sizes PRIVATE ${TPW_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/platform ${TPW_DECOMP_DIR}/platform)
+    add_test(NAME splash_sizes COMMAND tpw_host_splash_sizes)
+  endif()
   # The options panel's Screen resolution slider in the launcher (the port's fix resslider): the real DoScroll,
   # CPlayerSettings::SetResolution and PortApplyGameSize, the windows and the clock being the test's stand-ins. Made only with
   # the port's fixes: the original has no such choice of sizes.
@@ -1352,6 +1404,27 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
       target_link_options(tpw_host_tpi_fence_build PRIVATE -Wl,--export-all-symbols)
     endif()
     add_test(NAME tpi_fence_build COMMAND tpw_host_tpi_fence_build)
+  endif()
+  # First person over the TPI mod's bridges and through its tunnels, walked with the camera's own frame (HandleCamera, the Up
+  # and Down keys) on made-up ground, with no game data or window. Linked as the launcher is, so this also runs on Windows
+  # and checks the Mac's walls with the fixes OFF.
+  if(TARGET tpw_launcher)
+    add_library(tpw_host_tpi_first_person_crossings_objects OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_tpi_first_person_crossings.cpp launcher/pending_manual.cpp)
+    target_include_directories(tpw_host_tpi_first_person_crossings_objects PRIVATE ${TPW_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/platform ${TPW_DECOMP_DIR}/platform launcher)
+    target_link_libraries(tpw_host_tpi_first_person_crossings_objects PRIVATE SDL3::SDL3)
+    target_compile_definitions(tpw_host_tpi_first_person_crossings_objects PRIVATE TPW_HOST_TPI_FP_CROSSINGS_FIXED=$<BOOL:${TPW_PORT_FIX}>)
+    set(TPW_TPI_FP_CROSSINGS_STUBS ${CMAKE_CURRENT_BINARY_DIR}/stubs_tpi_first_person_crossings.cpp)
+    tpw_gen_stubs(${TPW_TPI_FP_CROSSINGS_STUBS} tpw_host_tpi_first_person_crossings_objects "Generating stand-ins for the TPI first person test")
+    add_executable(tpw_host_tpi_first_person_crossings $<TARGET_OBJECTS:tpw_host_tpi_first_person_crossings_objects> ${TPW_TPI_FP_CROSSINGS_STUBS})
+    target_include_directories(tpw_host_tpi_first_person_crossings PRIVATE ${TPW_INCLUDE_DIR} launcher)
+    target_link_libraries(tpw_host_tpi_first_person_crossings PRIVATE tpw tpw_platform tpw_launcher_ui)
+    if(TPW_LINUX)
+      target_link_libraries(tpw_host_tpi_first_person_crossings PRIVATE $<TARGET_FILE:tpw>)
+    endif()
+    if(WIN32)
+      target_link_options(tpw_host_tpi_first_person_crossings PRIVATE -Wl,--export-all-symbols)
+    endif()
+    add_test(NAME tpi_first_person_crossings COMMAND tpw_host_tpi_first_person_crossings)
   endif()
   # The keys each build gets (tests/host_pc_keys.cpp, the port's fix pc-keys): the seven real key tables and the keys SDL
   # gives them. Windows and Linux with the port's fixes have the PC original's Key Command Card, the Mac and a build without
@@ -1700,11 +1773,11 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
   # liblzma's and FFmpeg's (headers only; the game's platform layer and tpw_assets link them), and the stb headers' first
   # lines, which carry their versions.
   target_include_directories(tpw_launcher_ui PRIVATE $<TARGET_PROPERTY:tpw_libjpeg,INTERFACE_INCLUDE_DIRECTORIES>)
-  target_include_directories(tpw_launcher_ui SYSTEM PRIVATE $<TARGET_PROPERTY:tpw_archive,INTERFACE_INCLUDE_DIRECTORIES>
+  target_include_directories(tpw_launcher_ui PRIVATE $<TARGET_PROPERTY:tpw_archive,INTERFACE_INCLUDE_DIRECTORIES>
                              $<TARGET_PROPERTY:tpw_lzma,INTERFACE_INCLUDE_DIRECTORIES>)
   target_compile_definitions(tpw_launcher_ui PRIVATE LIBARCHIVE_STATIC LZMA_API_STATIC)
   if(TPW_MOVIES)
-    target_include_directories(tpw_launcher_ui SYSTEM PRIVATE $<TARGET_PROPERTY:tpw_ffmpeg,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_include_directories(tpw_launcher_ui PRIVATE $<TARGET_PROPERTY:tpw_ffmpeg,INTERFACE_INCLUDE_DIRECTORIES>)
     target_compile_definitions(tpw_launcher_ui PRIVATE TPW_HAVE_FFMPEG=1)
   endif()
   foreach(stb_header truetype rect_pack)
@@ -1720,7 +1793,7 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
   # written as PNG files for a look by eye: to TPW_UI_SCREENS_DIR, or to ui-screens/ in the build folder.
   add_executable(tpw_launcher_ui_tests launcher/ui/tests/host_ui_screens.cpp)
   target_link_libraries(tpw_launcher_ui_tests PRIVATE tpw_launcher_ui)
-  target_include_directories(tpw_launcher_ui_tests SYSTEM PRIVATE $<TARGET_PROPERTY:tpw_archive,INTERFACE_INCLUDE_DIRECTORIES>
+  target_include_directories(tpw_launcher_ui_tests PRIVATE $<TARGET_PROPERTY:tpw_archive,INTERFACE_INCLUDE_DIRECTORIES>
                              $<TARGET_PROPERTY:tpw_lzma,INTERFACE_INCLUDE_DIRECTORIES>)
   target_compile_definitions(tpw_launcher_ui_tests PRIVATE LIBARCHIVE_STATIC LZMA_API_STATIC)
   if(TPW_MOVIES)
@@ -1728,6 +1801,22 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
   endif()
   target_compile_definitions(tpw_launcher_ui_tests PRIVATE TPW_UI_SCREENS_DEFAULT="${CMAKE_CURRENT_BINARY_DIR}/ui-screens")
   add_test(NAME launcher_ui COMMAND tpw_launcher_ui_tests)
+  # The bundled libraries' headers win over other copies of them in CPATH, which Apple's cc sets to /usr/local/include
+  # (tests/host_bundled_headers.cpp, tpw-port #142): compiled with CPATH naming headers that stop the build.
+  set(TPW_OTHER_HEADERS ${CMAKE_CURRENT_BINARY_DIR}/other-headers)
+  foreach(header archive.h lzma.h zlib.h zconf.h libavcodec/avcodec.h libavutil/avconfig.h
+                 libavutil/common.h)
+    file(WRITE ${TPW_OTHER_HEADERS}/${header} "#error \"${header} is not the bundled one (tpw-port #142)\"\n")
+  endforeach()
+  add_executable(tpw_bundled_headers_tests tests/host_bundled_headers.cpp)
+  target_link_libraries(tpw_bundled_headers_tests PRIVATE tpw_archive tpw_lzma tpw_zlib)
+  if(TPW_MOVIES)
+    target_link_libraries(tpw_bundled_headers_tests PRIVATE tpw_ffmpeg)
+    target_compile_definitions(tpw_bundled_headers_tests PRIVATE TPW_HAVE_FFMPEG=1)
+  endif()
+  set_target_properties(tpw_bundled_headers_tests PROPERTIES
+                        CXX_COMPILER_LAUNCHER "${CMAKE_COMMAND};-E;env;CPATH=${TPW_OTHER_HEADERS}")
+  add_test(NAME bundled_headers COMMAND tpw_bundled_headers_tests)
   add_test(NAME launcher_language_ui COMMAND tpw_launcher_ui_tests --language-only
            "${CMAKE_BINARY_DIR}/language-ui-screens")
   if(TPW_PORT_FIX)
@@ -1790,6 +1879,15 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
   target_include_directories(tpw_fill_notch_tests PRIVATE launcher ${TPW_INCLUDE_DIR})
   target_link_libraries(tpw_fill_notch_tests PRIVATE SDL3::SDL3)
   add_test(NAME fill_notch COMMAND tpw_fill_notch_tests)
+  # macOS asks no question about reopening windows after a crash (launcher/window_state.h): the setting is registered for the
+  # process, written nowhere, and makes no application; and LauncherMain does it before its arguments and SDL.
+  add_executable(tpw_window_state_tests launcher/tests/window_state_tests.cpp launcher/window_state.cpp)
+  target_include_directories(tpw_window_state_tests PRIVATE launcher)
+  if(APPLE)
+    target_link_libraries(tpw_window_state_tests PRIVATE "-framework AppKit" "-framework CoreFoundation")
+  endif()
+  add_test(NAME window_state COMMAND tpw_window_state_tests)
+  add_test(NAME window_state_first COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/devtools/check_window_state.py)
   # The launcher's icon where the installer put it (launcher/installed_icon.h): which application in Applications is the
   # installer's for this launcher, the Start menu shortcut's icon file, and the icon written again only when it changed.
   add_executable(tpw_installed_icon_tests launcher/tests/installed_icon_tests.cpp launcher/installed_icon.cpp launcher/game_app.cpp)
@@ -1831,6 +1929,8 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
   add_test(NAME sam_originals_discs
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/devtools/gen_sam_defaults.py --check --if-present
                    --discs ${TPW_PC_ORIGINAL} --mac-disc ${TPW_MAC_CD})
+  # devtools/import_eur.py's check of the European folder follows the manifest's required files; a made-up tree, no disc.
+  add_test(NAME import_eur COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/launcher/tests/import_eur_test.py)
   # Which icon.png the launcher shows: the run's data folder's, the per-user folder's, or the stand-in (launcher/app_icon.h).
   add_test(NAME launcher_icon COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/launcher/tests/icon_choice_test.py $<TARGET_FILE:tpw_launcher>)
   # No function of the game or the launcher is looked up by its symbol at run time (a Linux launcher exports none of its
@@ -1838,6 +1938,17 @@ $<TARGET_FILE:tpw>\n$<TARGET_FILE:tpw_platform>\n$<JOIN:$<TARGET_OBJECTS:${objec
   add_test(NAME own_dlsym COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/devtools/check_own_dlsym.py)
   # A path's string() may throw on Windows under the UTF-8 process code page: tpw::PathText in its place (platform/path_text.h).
   add_test(NAME path_text COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/devtools/check_path_text.py)
+  # No compile command of the build names a folder of this tree's headers with -isystem or -idirafter, which another copy
+  # in CPATH or /usr/local/include would come before (tpw-port #142): devtools/check_bundled_headers.py reads the build's
+  # compile_commands.json. Xcode and Visual Studio's own generators write none, so the check is not made there.
+  if(CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+    add_test(NAME bundled_header_folders
+             COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/devtools/check_bundled_headers.py
+                     --compile-commands ${CMAKE_BINARY_DIR}/compile_commands.json
+                     --root ${CMAKE_CURRENT_SOURCE_DIR} --root ${CMAKE_BINARY_DIR})
+  else()
+    message(STATUS "tpw: ctest bundled_header_folders not made (${CMAKE_GENERATOR} writes no compile_commands.json)")
+  endif()
 else()
   message(STATUS "tpw: launcher not built (needs OpenGL and Python 3)")
 endif()

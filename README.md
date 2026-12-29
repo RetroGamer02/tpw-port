@@ -233,7 +233,8 @@ Mac keys. Windows and Linux: Option is Alt, Control is Ctrl. Tried: checked in p
 ### Updates
 
 - Checks GitHub at start, for releases only. Sends nothing about you.
-- Banner: "Version X.Y.Z is out". Update installs it (script installs) or opens the release page (built by hand).
+- Banner: "Version X.Y.Z is out". Update and Relaunch installs it and opens the new version by itself (script installs).
+  Built by hand: Update opens the release page.
   Flatpak: run `themepark update`. AppImage: download the new one from the release page.
 - Off: Settings, Check for updates. Once: `tpw_launcher --check-updates`.
 - The game never needs the internet.
@@ -360,7 +361,7 @@ use `build\tpw_launcher.exe 2> log.txt`.
 - [tpw-decomp](https://github.com/ThemeParkWorldDecomp/tpw-decomp) submodule: the translated game, bugs included.
 - launcher/: the launcher. launcher/net/ is the only internet code.
 - platform/: Mac and Windows shims on SDL3 and OpenGL. platform/vulkan/: the Linux Vulkan renderer.
-- overrides/: 847 fixes, listed in [FIXES.md](FIXES.md).
+- overrides/: 855 fixes, listed in [FIXES.md](FIXES.md).
 - mods/: the [tpw-mods](https://github.com/ThemeParkWorldDecomp/tpw-mods) submodule, via TPW_MOD_HOOK. `-DTPW_MODS_DIR=<folder>` points elsewhere.
 
 ### The Windows build
